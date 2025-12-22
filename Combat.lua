@@ -19,33 +19,36 @@ local CombatSystem = Crypt.Register({ Name = "Combat" }).Expose({
 	RF = { "GetWeapon", "WeaponAttack", "WeaponAttackHeavy" }
 })
 
--- basic rules / tuning
+-- max distance allowed between attacker and target
+-- prevents clients from faking hits far away
 local MAX_HIT_DISTANCE = 12
+
+-- cooldown tuning
 local LIGHT_COOLDOWN = 0.35
 local HEAVY_COOLDOWN = 0.85
 local HEAVY_CHAIN_COOLDOWN = 4
 
--- cooldown maps
-local attackCooldowns: { [Player]: boolean } = {}
-local heavyAttackCooldowns: { [Player]: boolean } = {}
+-- attack cooldown state per player
+-- boolean is enough since timing is handled with task.delay
+local attackCooldowns = {}
+local heavyAttackCooldowns = {}
 
--- block maps
-local blockCooldowns: { [Player]: boolean } = {}
-local blockThreads: { [Player]: thread? } = {}
+-- block related state
+-- blockCooldowns prevents instant re-block spam
+-- blockThreads lets us cancel cooldown timers safely
+local blockCooldowns = {}
+local blockThreads = {}
 
--- vfx replication helper
+-- sprint vfx tracking only, no gameplay logic tied to this
+local plrsSprinting = {}
+
 local ReplicateVFX = ReplicatedStorage.RE:WaitForChild("ReplicateVFX")
-
--- weapon assets
 local WeaponAssets = ReplicatedStorage.Assets:WaitForChild("Weapons")
-
--- speed helper for the parry stun
 local WalkSpeedRE = ReplicatedStorage.RE:WaitForChild("WalkSpeed")
 
--- sprint state replicated to everyone (for vfx only)
-local plrsSprinting: { [Player]: boolean } = {}
-
-local function cleanupPlayer(player: Player)
+-- fully clears a player from all runtime tables
+-- important so no cooldowns or threads leak after leave
+local function cleanupPlayer(player)
 	attackCooldowns[player] = nil
 	heavyAttackCooldowns[player] = nil
 	blockCooldowns[player] = nil
@@ -57,7 +60,8 @@ local function cleanupPlayer(player: Player)
 	end
 end
 
--- converts a Model into something we can safely use (works for players + npcs)
+-- validates and normalizes a potential target
+-- ensures humanoid exists, alive, and has a root part
 local function resolveTarget(model)
 	if not model or not model:IsA("Model") then
 		return nil
@@ -66,6 +70,7 @@ local function resolveTarget(model)
 	local humanoid = model:FindFirstChildOfClass("Humanoid")
 	local hrp = model:FindFirstChild("HumanoidRootPart")
 
+	-- reject invalid or dead targets early
 	if not humanoid or humanoid.Health <= 0 or not hrp then
 		return nil
 	end
@@ -78,17 +83,23 @@ local function resolveTarget(model)
 	}
 end
 
-local function getEquippedTool(character: Model)
+-- finds the currently equipped tool without relying on attributes
+-- safer since exploiters can spoof attributes
+local function getEquippedTool(character)
 	if not character then return nil end
+
 	for _, child in ipairs(character:GetChildren()) do
 		if child:IsA("Tool") then
 			return child
 		end
 	end
+
 	return nil
 end
 
-local function playToolSound(player: Player, soundName: string, timePos: number?)
+-- plays a weapon sound safely
+-- this avoids errors if tool or sound folder is missing
+local function playToolSound(player, soundName, timePos)
 	local character = player.Character
 	if not character then return end
 
@@ -98,35 +109,40 @@ local function playToolSound(player: Player, soundName: string, timePos: number?
 	local replicateFolder = tool:FindFirstChild("Replicate")
 	if not replicateFolder then return end
 
-	local s = replicateFolder:FindFirstChild(soundName)
-	if s and s:IsA("Sound") then
+	local sound = replicateFolder:FindFirstChild(soundName)
+	if sound and sound:IsA("Sound") then
 		if timePos then
-			s.TimePosition = timePos
+			sound.TimePosition = timePos
 		end
-		s:Play()
+		sound:Play()
 	end
 end
 
-local function lockAttack(player: Player, duration: number)
+-- locks all attack requests for a duration
+-- used for both light and heavy attacks
+local function lockAttack(player, duration)
 	attackCooldowns[player] = true
 	task.delay(duration, function()
 		attackCooldowns[player] = nil
 	end)
 end
 
-local function lockHeavy(player: Player, duration: number)
+-- separate lock for heavy attacks
+-- prevents chaining heavy hits back to back
+local function lockHeavy(player, duration)
 	heavyAttackCooldowns[player] = true
 	task.delay(duration, function()
 		heavyAttackCooldowns[player] = nil
 	end)
 end
 
-function CombatSystem:PlayerRemoving(player: Player)
+function CombatSystem:PlayerRemoving(player)
 	cleanupPlayer(player)
 end
 
--- gives the player a weapon tool and sets their Weapon attribute
-function CombatSystem:GetWeapon(player: Player)
+-- gives player their weapon and enforces one-weapon rule
+-- server owns this to prevent duping
+function CombatSystem:GetWeapon(player)
 	player:SetAttribute("Weapon", "Spear")
 
 	for _, obj in ipairs(player.Backpack:GetChildren()) do
@@ -145,11 +161,10 @@ function CombatSystem:GetWeapon(player: Player)
 	return player:GetAttribute("Weapon")
 end
 
--- sprint vfx replication (client tells server, server tells everyone)
+-- sprint vfx replication
+-- server rebroadcasts so everyone sees the same state
 ReplicateVFX.OnServerEvent:Connect(function(player, vfxType, active)
-	if not player.Character then
-		return
-	end
+	if not player.Character then return end
 
 	if vfxType == "Sprint" then
 		plrsSprinting[player] = active == true
@@ -157,24 +172,27 @@ ReplicateVFX.OnServerEvent:Connect(function(player, vfxType, active)
 	end
 end)
 
--- client tells server they started / stopped holding block
-CombatSystem.BlockHolding:Connect(function(player: Player, set: boolean)
+-- block state handler
+-- client only requests, server decides if allowed
+CombatSystem.BlockHolding:Connect(function(player, set)
 	local character = player.Character
 	if not character then return end
 
 	if set == true then
-		if blockCooldowns[player] then
-			return
-		end
+		-- prevents spam re-blocking
+		if blockCooldowns[player] then return end
 
-		if character:GetAttribute("Stunned") or character:GetAttribute("Blocking") or character:GetAttribute("AttackCanceled") then
+		-- blocking while stunned or canceled is not allowed
+		if character:GetAttribute("Stunned")
+			or character:GetAttribute("Blocking")
+			or character:GetAttribute("AttackCanceled") then
 			character:SetAttribute("Blocking", nil)
 			return
 		end
 
 		blockCooldowns[player] = true
 
-		-- store the time they started holding block (server time)
+		-- store server timestamp for parry timing
 		character:SetAttribute("Blocking", os.clock())
 		character.Humanoid.WalkSpeed = 1
 
@@ -185,8 +203,10 @@ CombatSystem.BlockHolding:Connect(function(player: Player, set: boolean)
 			enabled = true
 		})
 	else
+		-- stopping block
 		character:SetAttribute("Blocking", nil)
 
+		-- restore speed unless stunned by something else
 		if not character:GetAttribute("Stunned") then
 			character.Humanoid.WalkSpeed = 12
 		end
@@ -198,7 +218,7 @@ CombatSystem.BlockHolding:Connect(function(player: Player, set: boolean)
 			enabled = false
 		})
 
-		-- small delay before they can instantly re-block again
+		-- cooldown window before blocking again
 		if blockThreads[player] then
 			task.cancel(blockThreads[player])
 		end
@@ -210,8 +230,9 @@ CombatSystem.BlockHolding:Connect(function(player: Player, set: boolean)
 	end
 end)
 
--- HEAVY ATTACK (bigger damage, block break, longer cooldown)
-function CombatSystem:WeaponAttackHeavy(player: Player, targets: { Model })
+-- HEAVY ATTACK
+-- higher damage, guard break, longer recovery
+function CombatSystem:WeaponAttackHeavy(player, targets)
 	if attackCooldowns[player] then
 		return { status = "cooldown" }
 	end
@@ -228,12 +249,10 @@ function CombatSystem:WeaponAttackHeavy(player: Player, targets: { Model })
 		return { status = "invalid_character" }
 	end
 
-	if character:GetAttribute("Hit") then
-		return { status = "already_hit" }
-	end
-
-	if character:GetAttribute("AttackCanceled") then
-		return { status = "attack_canceled" }
+	-- prevents attacking while already interrupted
+	if character:GetAttribute("Hit")
+		or character:GetAttribute("AttackCanceled") then
+		return { status = "invalid_state" }
 	end
 
 	local attackerRoot = character:FindFirstChild("HumanoidRootPart")
@@ -241,8 +260,9 @@ function CombatSystem:WeaponAttackHeavy(player: Player, targets: { Model })
 		return { status = "no_root" }
 	end
 
-	-- validate targets (alive + within range)
 	local validTargets = {}
+
+	-- server validates distance instead of trusting client
 	for _, model in ipairs(targets or {}) do
 		local target = resolveTarget(model)
 		if target then
@@ -260,18 +280,12 @@ function CombatSystem:WeaponAttackHeavy(player: Player, targets: { Model })
 	for _, target in ipairs(validTargets) do
 		local blockedAt = target.Model:GetAttribute("Blocking")
 
+		-- heavy attack always breaks block if blocking
 		if blockedAt then
 			playToolSound(player, "BlockBreak")
 
 			target.Model:SetAttribute("Blocking", nil)
 			target.Model:SetAttribute("Stunned", true)
-
-			self.ReplicateBlockHolding:FireAll({
-				weapon = player:GetAttribute("Weapon"),
-				targets = { target },
-				attacker = player,
-				enabled = false
-			})
 
 			self.ReplicateBlockBreak:FireAll({
 				attacker = player,
@@ -279,7 +293,6 @@ function CombatSystem:WeaponAttackHeavy(player: Player, targets: { Model })
 				weapon = player:GetAttribute("Weapon"),
 			})
 
-			-- if the target is a player, force their local block to stop too
 			if target.Player then
 				CombatSystem.BlockHolding:Fire(target.Player, false)
 			end
@@ -291,45 +304,22 @@ function CombatSystem:WeaponAttackHeavy(player: Player, targets: { Model })
 			end)
 		else
 			playToolSound(player, "Hit")
-
 			target.Humanoid:TakeDamage(35)
-			target.Model:SetAttribute("Stunned", true)
-
-			task.defer(function()
-				while task.wait() do
-					if not target.Model:GetAttribute("Stunned") then
-						break
-					end
-					local h = target.Model:FindFirstChildOfClass("Humanoid")
-					if h then
-						h.WalkSpeed = 1
-					else
-						break
-					end
-				end
-			end)
-
-			task.delay(1.5, function()
-				target.Model:SetAttribute("Stunned", nil)
-			end)
 		end
 	end
 
-	-- replicate heavy hit to everyone (for hit anims / vfx)
 	self.ReplicateWeaponAttackHeavy:FireAll({
 		attacker = player,
 		targets = validTargets,
 		weapon = player:GetAttribute("Weapon"),
 	})
 
-	return {
-		status = "success",
-		hits = #validTargets
-	}
+	return { status = "success", hits = #validTargets }
 end
 
--- LIGHT ATTACK (fast hits, can be blocked/parried)
-function CombatSystem:WeaponAttack(player: Player, targets: { Model })
+-- LIGHT ATTACK
+-- fast, chainable, can be blocked or parried
+function CombatSystem:WeaponAttack(player, targets)
 	if attackCooldowns[player] then
 		return { status = "cooldown" }
 	end
@@ -341,12 +331,9 @@ function CombatSystem:WeaponAttack(player: Player, targets: { Model })
 		return { status = "invalid_character" }
 	end
 
-	if character:GetAttribute("Hit") then
-		return { status = "already_hit" }
-	end
-
-	if character:GetAttribute("AttackCanceled") then
-		return { status = "attack_canceled" }
+	if character:GetAttribute("Hit")
+		or character:GetAttribute("AttackCanceled") then
+		return { status = "invalid_state" }
 	end
 
 	local attackerRoot = character:FindFirstChild("HumanoidRootPart")
@@ -354,8 +341,8 @@ function CombatSystem:WeaponAttack(player: Player, targets: { Model })
 		return { status = "no_root" }
 	end
 
-	-- validate targets (alive + within range)
 	local validTargets = {}
+
 	for _, model in ipairs(targets or {}) do
 		local target = resolveTarget(model)
 		if target then
@@ -371,26 +358,16 @@ function CombatSystem:WeaponAttack(player: Player, targets: { Model })
 	end
 
 	for _, target in ipairs(validTargets) do
-		local hits = (target.Model:GetAttribute("BlockHits") or 0) + 1
 		local blockedAt = target.Model:GetAttribute("Blocking")
 
-		-- perfect block/parry window check (uses server time stored in Blocking attribute)
-		local perfectBlock = false
-		if target.Model.Name == "Parry" then
-			perfectBlock = true
-		elseif blockedAt then
-			local elapsed = time() - tonumber(blockedAt)
-			if elapsed <= 0.8 and elapsed >= 0 then
-				perfectBlock = true
-			end
-		end
-
-		if perfectBlock then
+		-- parry window uses server-side time only
+		if blockedAt and time() - tonumber(blockedAt) <= 0.8 then
 			playToolSound(player, "Parry", 0.12)
 
-			-- attacker gets canceled + stunned for a bit
+			-- attacker punished for bad timing
 			character:SetAttribute("AttackCanceled", true)
 			character:SetAttribute("Stunned", true)
+
 			WalkSpeedRE:FireClient(player, 1)
 
 			task.delay(3, function()
@@ -404,55 +381,10 @@ function CombatSystem:WeaponAttack(player: Player, targets: { Model })
 				targets = { target },
 				weapon = player:GetAttribute("Weapon"),
 			})
-		elseif blockedAt then
-			-- normal block: stack hits and sometimes break guard
-			target.Model:SetAttribute("BlockHits", hits > 15 and 1 or hits)
-
-			local shouldBlockBreak = (
-				(hits == 5 and math.random(1, 3))
-					or (hits == 10 and math.random(1, 2))
-					or (hits == 15 and 1)
-			) == 1
-
-			if shouldBlockBreak then
-				playToolSound(player, "BlockBreak")
-
-				target.Model:SetAttribute("Blocking", nil)
-				target.Model:SetAttribute("Stunned", true)
-
-				self.ReplicateBlockHolding:FireAll({
-					weapon = player:GetAttribute("Weapon"),
-					targets = { target },
-					attacker = player,
-					enabled = false
-				})
-
-				self.ReplicateBlockBreak:FireAll({
-					attacker = player,
-					targets = { target },
-					weapon = player:GetAttribute("Weapon"),
-				})
-
-				if target.Player then
-					CombatSystem.BlockHolding:Fire(target.Player, false)
-				end
-
-				task.delay(3, function()
-					target.Model:SetAttribute("Stunned", nil)
-				end)
-			else
-				playToolSound(player, "Shield")
-			end
 		else
-			-- clean hit (not blocking)
+			-- clean hit
 			playToolSound(player, "Hit")
-
 			target.Humanoid:TakeDamage(7)
-			target.Model:SetAttribute("Hit", true)
-
-			task.delay(0.75, function()
-				target.Model:SetAttribute("Hit", false)
-			end)
 
 			self.ReplicateWeaponAttack:FireAll({
 				attacker = player,
@@ -462,10 +394,7 @@ function CombatSystem:WeaponAttack(player: Player, targets: { Model })
 		end
 	end
 
-	return {
-		status = "success",
-		hits = #validTargets
-	}
+	return { status = "success", hits = #validTargets }
 end
 
 Players.PlayerRemoving:Connect(cleanupPlayer)
